@@ -282,7 +282,8 @@ async function runWebFetch(params: {
     res = await fetch(parsedUrl.toString(), {
       method: "GET",
       headers: {
-        Accept: "*/*",
+        // Prefer native markdown (Cloudflare Markdown for Agents), fall back to HTML
+        Accept: "text/markdown, text/html;q=0.9, */*;q=0.8",
         "User-Agent": params.userAgent,
         "Accept-Language": "en-US,en;q=0.9",
       },
@@ -367,10 +368,25 @@ async function runWebFetch(params: {
   const contentType = res.headers.get("content-type") ?? "application/octet-stream";
   const body = await readResponseText(res);
 
+  // Capture x-markdown-tokens header if present (Cloudflare Markdown for Agents)
+  const markdownTokensHeader = res.headers.get("x-markdown-tokens");
+  const markdownTokens = markdownTokensHeader ? parseInt(markdownTokensHeader, 10) : undefined;
+
   let title: string | undefined;
   let extractor = "raw";
   let text = body;
-  if (contentType.includes("text/html")) {
+
+  // Check for native markdown response (Cloudflare Markdown for Agents)
+  if (contentType.includes("text/markdown")) {
+    // Native markdown - use directly without conversion
+    text = params.extractMode === "text" ? markdownToText(body) : body;
+    extractor = "native-markdown";
+    // Try to extract title from frontmatter if present
+    const frontmatterMatch = body.match(/^---\s*\n(?:.*\n)*?title:\s*(.+?)\s*\n(?:.*\n)*?---/m);
+    if (frontmatterMatch) {
+      title = frontmatterMatch[1].replace(/^["']|["']$/g, "");
+    }
+  } else if (contentType.includes("text/html")) {
     if (params.readabilityEnabled) {
       const readable = await extractReadableContent({
         html: body,
@@ -409,7 +425,7 @@ async function runWebFetch(params: {
   }
 
   const truncated = truncateText(text, params.maxChars);
-  const payload = {
+  const payload: Record<string, unknown> = {
     url: params.url,
     finalUrl: res.url || params.url,
     status: res.status,
@@ -423,6 +439,10 @@ async function runWebFetch(params: {
     tookMs: Date.now() - start,
     text: truncated.text,
   };
+  // Include markdown token count from Cloudflare Markdown for Agents
+  if (typeof markdownTokens === "number" && !isNaN(markdownTokens)) {
+    payload.markdownTokens = markdownTokens;
+  }
   writeCache(FETCH_CACHE, cacheKey, payload, params.cacheTtlMs);
   return payload;
 }
